@@ -238,6 +238,8 @@ export class BookingService {
     this.parseCalendarDate(dateText);
     const dayStart = `${dateText}T00:00:00+09:00`;
     const dayEnd = `${this.addDays(dateText, 1)}T00:00:00+09:00`;
+    const weekday = new Date(`${dateText}T00:00:00Z`).getUTCDay();
+    const fridayOpenings = weekday === 5 ? await this.listFridayOpenings(db, dateText) : [];
     const occupied = await db.prepare(`
       SELECT start_at, end_at, 'booking' AS period_type FROM bookings
       WHERE status = 'confirmed' AND id != ? AND start_at < ? AND end_at > ?
@@ -258,6 +260,7 @@ export class BookingService {
       const startAt = `${dateText}T${timeText}:00+09:00`;
       if (Date.parse(startAt) <= Date.now()) continue;
       const { endAt } = this.parseStart(dateText, timeText, menu.duration);
+      if (weekday === 5 && !fridayOpenings.some(opening => opening.start_at <= startAt && opening.end_at >= endAt)) continue;
       const collision = occupied.results.some(period => period.period_type === "booking"
         ? period.start_at < this.addMinutes(endAt, BOOKING_BUFFER_MINUTES)
           && period.end_at > this.addMinutes(startAt, -BOOKING_BUFFER_MINUTES)
@@ -269,7 +272,40 @@ export class BookingService {
     return { slots, contactSlots };
   }
 
+  static async listFridayOpenings(db, dateText) {
+    const startAt = `${dateText}T00:00:00+09:00`;
+    const endAt = `${this.addDays(dateText, 1)}T00:00:00+09:00`;
+    const result = await db.prepare(`SELECT id,start_at,end_at FROM friday_openings
+      WHERE start_at >= ? AND start_at < ? ORDER BY start_at`).bind(startAt,endAt).all();
+    return result.results;
+  }
+
+  static async createFridayOpening(db, opening) {
+    return db.prepare(`INSERT INTO friday_openings(id,start_at,end_at,created_at)
+      SELECT ?,?,?,? WHERE NOT EXISTS (
+        SELECT 1 FROM friday_openings WHERE start_at < ? AND end_at > ?
+      ) AND NOT EXISTS (
+        SELECT 1 FROM bookings WHERE status='confirmed' AND start_at < ? AND end_at > ?
+      ) AND NOT EXISTS (
+        SELECT 1 FROM blocked_periods WHERE start_at < ? AND end_at > ?
+      ) AND NOT EXISTS (
+        SELECT 1 FROM google_calendar_busy WHERE start_at < ? AND end_at > ?
+      ) RETURNING *`).bind(opening.id,opening.startAt,opening.endAt,opening.createdAt,
+      opening.endAt,opening.startAt,opening.endAt,opening.startAt,opening.endAt,opening.startAt,
+      opening.endAt,opening.startAt).first();
+  }
+
+  static async deleteFridayOpening(db, id) {
+    return db.prepare('DELETE FROM friday_openings WHERE id=? RETURNING id').bind(id).first();
+  }
+
+  static async deleteFridayOpeningsForDate(db, dateText) {
+    return db.prepare('DELETE FROM friday_openings WHERE start_at>=? AND start_at<? RETURNING id')
+      .bind(`${dateText}T00:00:00+09:00`,`${this.addDays(dateText,1)}T00:00:00+09:00`).all();
+  }
+
   static async createBooking(db, booking) {
+    const friday = new Date(`${booking.startAt.slice(0,10)}T00:00:00Z`).getUTCDay() === 5;
     const inserted = await db.prepare(`
       INSERT INTO bookings (
         id, booking_number, idempotency_key, start_at, end_at, menu,
@@ -284,6 +320,7 @@ export class BookingService {
         SELECT 1 FROM blocked_periods WHERE ${BLOCK_OVERLAP}
       )
       AND NOT EXISTS (SELECT 1 FROM google_calendar_busy WHERE start_at < ? AND end_at > ?)
+      AND (? = 0 OR EXISTS (SELECT 1 FROM friday_openings WHERE start_at <= ? AND end_at >= ?))
       ON CONFLICT(idempotency_key) DO NOTHING
       RETURNING *
     `).bind(
@@ -303,7 +340,8 @@ export class BookingService {
       this.addMinutes(booking.startAt, -BOOKING_BUFFER_MINUTES),
       this.addMinutes(booking.endAt, BOOKING_BUFFER_MINUTES), booking.endAt,
       this.addMinutes(booking.startAt, -BOOKING_BUFFER_MINUTES), booking.startAt,
-      booking.endAt, booking.startAt
+      booking.endAt, booking.startAt,
+      friday ? 1 : 0, booking.startAt, booking.endAt
     ).first();
 
     if (inserted) return { row: inserted, created: true };
@@ -336,6 +374,7 @@ export class BookingService {
   }
 
   static async rescheduleBooking(db, bookingId, startAt, endAt) {
+    const friday = new Date(`${startAt.slice(0,10)}T00:00:00Z`).getUTCDay() === 5;
     return db.prepare(`
       UPDATE bookings
       SET start_at = ?, end_at = ?, notification_status = 'pending', notification_error = '', updated_at = ?
@@ -348,12 +387,14 @@ export class BookingService {
           SELECT 1 FROM blocked_periods WHERE ${BLOCK_OVERLAP}
         )
         AND NOT EXISTS (SELECT 1 FROM google_calendar_busy WHERE start_at < ? AND end_at > ?)
+        AND (? = 0 OR EXISTS (SELECT 1 FROM friday_openings WHERE start_at <= ? AND end_at >= ?))
       RETURNING id
     `).bind(
       startAt, endAt, this.isoLocal(new Date()), bookingId, bookingId,
       this.addMinutes(endAt, BOOKING_BUFFER_MINUTES), this.addMinutes(startAt, -BOOKING_BUFFER_MINUTES),
       this.addMinutes(endAt, BOOKING_BUFFER_MINUTES), endAt,
-      this.addMinutes(startAt, -BOOKING_BUFFER_MINUTES), startAt, endAt, startAt
+      this.addMinutes(startAt, -BOOKING_BUFFER_MINUTES), startAt, endAt, startAt,
+      friday ? 1 : 0, startAt, endAt
     ).first();
   }
 
@@ -374,6 +415,7 @@ export class BookingService {
 
   static async createBlock(db, block) {
     const patient = block.blockType === 'patient' && !!block.menu;
+    const friday = new Date(`${block.startAt.slice(0,10)}T00:00:00Z`).getUTCDay() === 5;
     const paddedStart = patient ? this.addMinutes(block.startAt, -BOOKING_BUFFER_MINUTES) : block.startAt;
     const paddedEnd = patient ? this.addMinutes(block.endAt, BOOKING_BUFFER_MINUTES) : block.endAt;
     return db.prepare(`
@@ -387,11 +429,13 @@ export class BookingService {
         SELECT 1 FROM blocked_periods WHERE ${BLOCK_OVERLAP}
       )
       AND NOT EXISTS (SELECT 1 FROM google_calendar_busy WHERE start_at < ? AND end_at > ?)
+      AND (? = 0 OR EXISTS (SELECT 1 FROM friday_openings WHERE start_at <= ? AND end_at >= ?))
       RETURNING *
     `).bind(
       block.id, block.startAt, block.endAt, block.note, block.createdAt,
       block.blockType || 'private', block.customerName || '', block.phone || '', block.menu || '',
-      paddedEnd, paddedStart, paddedEnd, block.endAt, paddedStart, block.startAt, block.endAt, block.startAt
+      paddedEnd, paddedStart, paddedEnd, block.endAt, paddedStart, block.startAt, block.endAt, block.startAt,
+      friday ? 1 : 0, block.startAt, block.endAt
     ).first();
   }
 

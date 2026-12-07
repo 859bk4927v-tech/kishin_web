@@ -138,7 +138,7 @@ class ReservationPage {
     this.calendar.setAttribute('aria-busy', 'true');
     try {
       const results = await Promise.all(dates.map(async date => {
-        if (date > this.config.maxDate || this.config.closedWeekdays.includes(WeeklyCalendar.weekday(date))) return [date, [], []];
+        if (date > this.config.maxDate) return [date, [], []];
         const params = new URLSearchParams({ date, menu });
         const data = await ApiClient.request(`/api/availability?${params}`);
         return [date, data.slots, data.contactSlots || []];

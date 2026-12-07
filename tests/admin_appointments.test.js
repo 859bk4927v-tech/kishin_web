@@ -21,6 +21,10 @@ function database(t) {
     const statement = sqlite.prepare(sql);
     return { bind: (...values) => ({ first: async () => statement.get(...values) || null,
       all: async () => ({ results: statement.all(...values) }), run: async () => statement.run(...values) }) };
+  }, async batch(statements) {
+    sqlite.exec('BEGIN');
+    try { const results=[]; for(const statement of statements) results.push(await statement.run()); sqlite.exec('COMMIT'); return results; }
+    catch(error) { sqlite.exec('ROLLBACK'); throw error; }
   }};
 }
 const envFor = db => ({ BOOKING_DB: db, ADMIN_TOKEN: adminToken });
@@ -42,6 +46,31 @@ test('admin can save and reload a short-notice patient appointment with optional
     { headers: { Authorization: 'Bearer ' + adminToken } }), envFor(db));
   assert.equal(read.status, 200);
   assert.deepEqual((await read.json()).blocks, [saved]);
+});
+
+test('admin can open multiple remaining Fridays for the full day and repeated opens are harmless',async t=>{
+  const db=database(t),env=envFor(db);
+  const request=new Request('https://example.test/api/admin/friday-openings',{method:'POST',
+    headers:{Authorization:`Bearer ${adminToken}`,'Content-Type':'application/json'},body:JSON.stringify({dates:['2026-10-23','2026-10-30']})});
+  const response=await BookingApi.handle(request,env);assert.equal(response.status,201);
+  const query=new Request('https://example.test/api/admin/friday-openings?month=2026-10',{headers:{Authorization:`Bearer ${adminToken}`}});
+  let data=await (await BookingApi.handle(query,env)).json();
+  assert.deepEqual(data.fridays.map(({date,opened})=>({date,opened})),[
+    {date:'2026-10-16',opened:false},{date:'2026-10-23',opened:true},{date:'2026-10-30',opened:true}
+  ]);
+  const row=await db.prepare('SELECT start_at,end_at FROM friday_openings ORDER BY start_at').bind().all();
+  assert.deepEqual(row.results.map(item=>[item.start_at,item.end_at]),[
+    ['2026-10-23T09:00:00+09:00','2026-10-24T00:00:00+09:00'],
+    ['2026-10-30T09:00:00+09:00','2026-10-31T00:00:00+09:00']
+  ]);
+  const adminPeriod=await BookingApi.handle(post({...input,date:'2026-10-23',blockType:'private'}),env);
+  assert.equal(adminPeriod.status,201);
+  const remove=new Request('https://example.test/api/admin/friday-openings/2026-10-23',{
+    method:'DELETE',headers:{Authorization:`Bearer ${adminToken}`}
+  });
+  assert.equal((await BookingApi.handle(remove,env)).status,200);
+  data=await (await BookingApi.handle(query,env)).json();
+  assert.equal(data.fridays.find(day=>day.date==='2026-10-23').opened,false);
 });
 
 test('patient phone is trimmed and persists, while private and legacy entries discard patient-only fields', async t => {

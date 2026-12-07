@@ -40,6 +40,10 @@ class AdminPage {
     this.dashboard = this.document.getElementById("adminDashboard");
     this.dateInput = this.document.getElementById("adminDate");
     this.blockForm = this.document.getElementById("adminBlockForm");
+    this.showAddAppointment = this.document.getElementById('showAddAppointment');
+    this.showFridayOpening = this.document.getElementById('showFridayOpening');
+    this.fridayOpeningForm = this.document.getElementById('fridayOpeningForm');
+    this.fridayOpeningList = this.document.getElementById('fridayOpeningList');
     this.blockDate = this.document.getElementById("adminBlockDate");
     this.blockStart = this.document.getElementById("adminBlockStart");
     this.blockEnd = this.document.getElementById("adminBlockEnd");
@@ -53,6 +57,7 @@ class AdminPage {
     this.patientSlot = this.document.getElementById('adminPatientSlot');
     this.calendarHelp = this.document.getElementById('adminCalendarHelp');
     this.patientAvailability = new Map();
+    this.openFridays = new Set();
     this.patientSelection = null;
     this.blockSubmit = this.document.getElementById("adminBlockSubmit");
     this.bookingList = this.document.getElementById("bookingList");
@@ -82,6 +87,9 @@ class AdminPage {
       this.refresh();
     });
     this.blockForm.addEventListener("submit", (event) => this.saveBlock(event));
+    this.fridayOpeningForm.addEventListener('submit', event => this.saveFridayOpening(event));
+    this.showAddAppointment.addEventListener('click', () => this.toggleEntryForm(this.blockForm,this.showAddAppointment));
+    this.showFridayOpening.addEventListener('click', () => this.toggleEntryForm(this.fridayOpeningForm,this.showFridayOpening));
     this.blockStart.addEventListener("change", () => this.updateBlockEndOptions());
     this.blockType.addEventListener("change", () => this.updateBlockTypeFields());
     this.blockMenu.addEventListener('change', () => { this.clearPatientSelection(); this.refresh(); });
@@ -99,6 +107,19 @@ class AdminPage {
       notice.className = `booking-notice is-${kind}`;
       notice.textContent = message;
     }
+  }
+
+  toggleEntryForm(form,button) {
+    const opening=!form.hidden;
+    this.blockForm.hidden=true;
+    this.fridayOpeningForm.hidden=true;
+    this.showAddAppointment.setAttribute('aria-expanded','false');
+    this.showFridayOpening.setAttribute('aria-expanded','false');
+    if(opening)return;
+    form.hidden=false;
+    button.setAttribute('aria-expanded','true');
+    if(form===this.fridayOpeningForm)this.loadFridayOpenings();
+    form.scrollIntoView({behavior:'smooth',block:'start'});
   }
 
   clearNotice() {
@@ -205,7 +226,7 @@ class AdminPage {
             cell.append(button);
             return;
           }
-          const closed = this.config.closedWeekdays.includes(WeeklyCalendar.weekday(date));
+          const closed = this.config.closedWeekdays.includes(WeeklyCalendar.weekday(date)) && !this.openFridays.has(date);
           const moment = Date.parse(`${date}T${time}:00+09:00`);
           const preparation = [...active, ...blocks.filter(item => item.blockType === 'patient' && item.menu)].some(item => {
             const end = Date.parse(`${item.date}T00:00:00+09:00`) +
@@ -320,6 +341,41 @@ class AdminPage {
     fill(this.blockStart, times);
     fill(this.blockEnd, [...times.slice(1), endTime]);
     this.updateBlockEndOptions();
+  }
+
+  async loadFridayOpenings() {
+    this.fridayOpeningList.replaceChildren();
+    try {
+      const month=this.config.minDate.slice(0,7);
+      const {fridays}=await this.request(`/api/admin/friday-openings?month=${encodeURIComponent(month)}`);
+      if(!fridays.length) { this.fridayOpeningList.textContent='今月、解放できる金曜日はありません。'; return; }
+      for(const friday of fridays) {
+        const label=this.document.createElement('label');label.className='friday-opening-option';
+        const input=this.document.createElement('input');input.type='checkbox';input.value=friday.date;input.disabled=friday.opened;
+        label.append(input,this.document.createTextNode(`${friday.date}（${friday.opened?'解放済み':'休診日'}）`));
+        this.fridayOpeningList.append(label);
+        if(friday.opened) this.fridayOpeningList.append(this.createButton('解放を取り消す','btn btn-outline',async()=>{
+          try {
+            await this.request(`/api/admin/friday-openings/${encodeURIComponent(friday.date)}`,{method:'DELETE'});
+            this.showNotice(`${friday.date}の解放を取り消しました。`,'success');
+            await Promise.all([this.loadFridayOpenings(),this.refresh()]);
+          } catch(error) {this.showNotice(error.message);}
+        }));
+      }
+    } catch(error) { this.fridayOpeningList.textContent=error.message; }
+  }
+
+  async saveFridayOpening(event) {
+    event.preventDefault();
+    const dates=Array.from(this.fridayOpeningList.querySelectorAll('input[type="checkbox"]:checked'),input=>input.value);
+    if(!dates.length) {this.showNotice('解放する金曜日を選択してください。');return;}
+    try {
+      await this.request('/api/admin/friday-openings',{method:'POST',body:JSON.stringify({
+        dates
+      })});
+      this.showNotice('選択した金曜日を一日解放しました。','success');
+      await Promise.all([this.loadFridayOpenings(),this.refresh()]);
+    } catch(error) { this.showNotice(error.message); }
   }
 
   updateBlockEndOptions() {
@@ -545,6 +601,7 @@ class AdminPage {
     }
     const requestId = ++this.refreshRequestId;
     this.patientAvailability = new Map();
+    this.openFridays = new Set();
     this.closeBookingDialog();
     this.calendar.replaceChildren();
     this.cancelledList.replaceChildren();
@@ -555,16 +612,19 @@ class AdminPage {
     try {
       const menu = this.blockType.value === 'patient' ? this.blockMenu.value : '';
       const dates = WeeklyCalendar.dates(this.dateInput.value);
-      const [results, availability] = await Promise.all([
+      const months=[...new Set(dates.map(date=>date.slice(0,7)))];
+      const [results, availability, fridayCalendars] = await Promise.all([
         Promise.all(dates.map(date => this.request(`/api/admin/bookings?date=${encodeURIComponent(date)}`))),
         Promise.all(dates.map(async date => {
-          if (!menu || date < this.config.minDate || date > this.config.maxDate || this.config.closedWeekdays.includes(WeeklyCalendar.weekday(date))) return [date, []];
+          if (!menu || date < this.config.minDate || date > this.config.maxDate) return [date, []];
           const data = await this.request(`/api/admin/availability?date=${date}&menu=${encodeURIComponent(menu)}`);
           return [date, data.slots];
-        }))
+        })),
+        Promise.all(months.map(month=>this.request(`/api/admin/friday-openings?month=${encodeURIComponent(month)}`)))
       ]);
       if (requestId !== this.refreshRequestId) return false;
       this.patientAvailability = new Map(availability.map(([date, slots]) => [date, new Set(slots)]));
+      this.openFridays = new Set(fridayCalendars.flatMap(calendar=>calendar.fridays).filter(day=>day.opened).map(day=>day.date));
       if (this.patientSelection && !this.patientAvailability.get(this.patientSelection.date)?.has(this.patientSelection.time)) this.clearPatientSelection();
       this.renderBookings(results.flatMap(data => data.bookings), results.flatMap(data => data.blocks || []));
       return true;

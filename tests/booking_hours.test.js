@@ -291,7 +291,15 @@ test('Friday is closed while Sunday accepts reservations through the API', async
   assert.equal(Service.parseDate(sunday, 60), sunday);
   const env = { BOOKING_DB: db, BOOKING_DAYS_AHEAD: '60' };
   const closed = await BookingApi.getAvailability(new URL(`https://example.test/api/availability?date=${friday}&menu=first_visit`), env);
-  assert.equal(closed.status, 400);
+  assert.equal(closed.status, 200);
+  assert.deepEqual((await closed.json()).slots, []);
+  await Service.createFridayOpening(db,{id:'friday-opening',startAt:`${friday}T14:00:00+09:00`,endAt:`${friday}T17:00:00+09:00`,createdAt:new Date().toISOString()});
+  const fridayOpen=await BookingApi.getAvailability(new URL(`https://example.test/api/availability?date=${friday}&menu=followup_60`),env);
+  assert.deepEqual((await fridayOpen.json()).slots,['14:00','14:30','15:00','15:30','16:00']);
+  assert.deepEqual(await Service.getAvailableSlots(db,friday,'followup_90'),['14:00','14:30','15:00','15:30']);
+  const fridayBooking=booking(friday,'14:00','followup_60');
+  assert.ok(await Service.createBooking(db,fridayBooking));
+  assert.equal((await Service.createBooking(db,booking(friday,'15:00','followup_60'))).row,null);
   const open = await BookingApi.getAvailability(new URL(`https://example.test/api/availability?date=${sunday}&menu=first_visit`), env);
   assert.equal(open.status, 200);
   const { slots } = await open.json();
@@ -375,7 +383,7 @@ test('midnight booking blocks overlapping slots and stays visible on its origina
   assert.equal(display.endTime, '24:00');
   assert.equal(display.date, date);
   assert.equal((await Service.listBookings(db, '2100-01-01')).length, 0);
-  assert.equal((await Service.getAvailableSlots(db, '2100-01-01', 'first_visit'))[0], '09:00');
+  assert.deepEqual(await Service.getAvailableSlots(db, '2100-01-01', 'first_visit'), []);
 });
 
 test('admin can block through 24:00 without allowing overlapping bookings', async t => {

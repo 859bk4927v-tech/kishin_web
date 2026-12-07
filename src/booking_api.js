@@ -53,6 +53,9 @@ export class BookingApi {
     if (request.method === "GET" && pathname === "/api/config") return this.getConfig(env);
     if (request.method === "GET" && pathname === "/api/availability") return this.getAvailability(url, env);
     if (request.method === "GET" && pathname === "/api/admin/availability") return this.getAdminAvailability(request, url, env);
+    if (pathname === "/api/admin/friday-openings" && request.method === "GET") return this.getAdminFridayOpenings(request,url,env);
+    if (pathname === "/api/admin/friday-openings" && request.method === "POST") return this.createAdminFridayOpening(request,env);
+    if (pathname.startsWith("/api/admin/friday-openings/") && request.method === "DELETE") return this.deleteAdminFridayOpening(request,pathname,env);
     if (request.method === "POST" && pathname === "/api/bookings") return this.createBooking(request, env);
     if (pathname === "/api/admin/bookings") {
       if (request.method === "GET") return this.getAdminBookings(request, url, env);
@@ -154,7 +157,9 @@ export class BookingApi {
     let selectedDate;
     let menu;
     try {
-      selectedDate = BookingService.parseDate(url.searchParams.get("date"), this.daysAhead(env));
+      selectedDate = BookingService.parseCalendarDate(url.searchParams.get("date"));
+      const today=BookingService.todayJst();
+      if (selectedDate < today || selectedDate > BookingService.addDays(today,this.daysAhead(env))) throw new Error("予約できる期間外の日付です。");
       menu = url.searchParams.get("menu");
       BookingService.parseBookableMenu(menu);
     } catch (error) {
@@ -205,7 +210,9 @@ export class BookingApi {
     try {
       const body = await this.readJson(request);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("予定を確認してください。");
-      const date = BookingService.parseDate(body.date, this.daysAhead(env));
+      const date = BookingService.parseCalendarDate(body.date);
+      const today=BookingService.todayJst();
+      if(date<today||date>BookingService.addDays(today,this.daysAhead(env))) throw new Error('予約できる期間外の日付です。');
       const note = typeof body.note === "string" ? body.note.trim() : "";
       if (note.length > 100) throw new Error("予定のメモは100文字以内にしてください。");
       // Older admin clients omit the type and keep creating private periods.
@@ -234,6 +241,55 @@ export class BookingApi {
     } catch {
       return this.json(500, { error: "予定を保存できませんでした。" });
     }
+  }
+
+  static async getAdminFridayOpenings(request,url,env) {
+    const authError=await this.requireAdmin(request,env);if(authError)return authError;
+    try {
+      const month=url.searchParams.get('month')||BookingService.todayJst().slice(0,7);
+      if(!/^\d{4}-\d{2}$/.test(month)) throw new Error();
+      const first=`${month}-01`;
+      const today=BookingService.todayJst(),fridays=[];
+      for(let date=first;date.slice(0,7)===month;date=BookingService.addDays(date,1)) {
+        if(date>=today&&new Date(`${date}T00:00:00Z`).getUTCDay()===5) fridays.push(date);
+      }
+      const opened=await env.BOOKING_DB.prepare(`SELECT substr(start_at,1,10) AS date,MIN(id) AS id FROM friday_openings
+        WHERE start_at>=? AND start_at<? GROUP BY substr(start_at,1,10)`).bind(first,`${BookingService.addDays(first,32)}T00:00:00+09:00`).all();
+      const openDates=new Map(opened.results.map(row=>[row.date,row.id]));
+      return this.json(200,{month,fridays:fridays.map(date=>({date,opened:openDates.has(date),openingId:openDates.get(date)||''}))});
+    } catch { return this.json(400,{error:'対象月を確認してください。'}); }
+  }
+
+  static async createAdminFridayOpening(request,env) {
+    const authError=await this.requireAdmin(request,env);if(authError)return authError;
+    try {
+      const body=await this.readJson(request),dates=body?.dates;
+      if(!Array.isArray(dates)||!dates.length||dates.length>5) throw new Error('解放する金曜日を選択してください。');
+      const today=BookingService.todayJst();
+      const month=dates[0]?.slice(0,7),prepared=[];
+      if(dates.some(date=>typeof date!=='string'||date.slice(0,7)!==month||date<today||
+        date>BookingService.addDays(today,this.daysAhead(env))||new Date(`${date}T00:00:00Z`).getUTCDay()!==5))
+        throw new Error('予約受付期間内の金曜日を選択してください。');
+      for(const date of dates) BookingService.parseCalendarDate(date);
+      if(new Set(dates).size!==dates.length) throw new Error('同じ日付が重複しています。');
+      for(const date of dates) prepared.push(env.BOOKING_DB.prepare(`INSERT INTO friday_openings(id,start_at,end_at,created_at)
+        SELECT ?,?, ?,? WHERE NOT EXISTS(SELECT 1 FROM friday_openings WHERE start_at>=? AND start_at<?)`)
+        .bind(crypto.randomUUID(),`${date}T09:00:00+09:00`,`${BookingService.addDays(date,1)}T00:00:00+09:00`,BookingService.isoLocal(new Date()),
+          `${date}T00:00:00+09:00`,`${BookingService.addDays(date,1)}T00:00:00+09:00`));
+      await env.BOOKING_DB.batch(prepared);
+      return this.json(201,{ok:true,count:dates.length});
+    } catch(error) {return this.json(400,{error:error.message||'受付枠を登録できませんでした。'});}
+  }
+
+  static async deleteAdminFridayOpening(request,pathname,env) {
+    const authError=await this.requireAdmin(request,env);if(authError)return authError;
+    const date=decodeURIComponent(pathname.slice('/api/admin/friday-openings/'.length));
+    try {
+      BookingService.parseCalendarDate(date);
+      if(new Date(`${date}T00:00:00Z`).getUTCDay()!==5) return this.json(400,{error:'金曜日を選択してください。'});
+      const deleted=await BookingService.deleteFridayOpeningsForDate(env.BOOKING_DB,date);
+      return deleted.results.length?this.json(200,{ok:true}):this.json(404,{error:'受付枠が見つかりません。'});
+    } catch {return this.json(400,{error:'日付を確認してください。'});}
   }
 
   static async deleteAdminBlock(request, env, blockId) {
@@ -268,7 +324,9 @@ export class BookingApi {
       if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9_-]{16,100}$/.test(idempotencyKey)) {
         throw new Error("ページを再読み込みしてから、もう一度お試しください。");
       }
-      selectedDate = BookingService.parseDate(body.date, this.daysAhead(env));
+      selectedDate = BookingService.parseCalendarDate(body.date);
+      const today=BookingService.todayJst();
+      if (selectedDate < today || selectedDate > BookingService.addDays(today,this.daysAhead(env))) throw new Error("予約できる期間外の日付です。");
       menuCode = body.menu;
       menu = BookingService.parseBookableMenu(menuCode);
       selectedTime = body.time;
@@ -389,7 +447,9 @@ export class BookingApi {
     try {
       const body = await this.readJson(request);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("送信内容を確認してください。");
-      selectedDate = BookingService.parseDate(body.date, this.daysAhead(env));
+      selectedDate = BookingService.parseCalendarDate(body.date);
+      const today=BookingService.todayJst();
+      if(selectedDate<today||selectedDate>BookingService.addDays(today,this.daysAhead(env))) throw new Error('予約できる期間外の日付です。');
       selectedTime = body.time;
     } catch (error) {
       return this.json(400, { error: error.message || "予約内容を確認してください。" });
